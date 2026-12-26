@@ -92,6 +92,9 @@ class Mvc2App : public rex::app::TitleApp {
     // Keyboard plays as a controller when no pad is connected.
     (void)settings.SetText(rex::SettingLayer::kTitle, "hid.mnk_mode", "true");
     (void)settings.SetText(rex::SettingLayer::kTitle, "ui.fullscreen", "true");
+    // A deeper audio queue: the emulated Dreamcast's sound stream keeps playing through the
+    // moments the game is busy loading (menus, between rounds). Default is 8 frames.
+    (void)settings.SetText(rex::SettingLayer::kTitle, "apu.max_queued_frames", "24");
     if (auto game = FindGame(); !game.empty()) {
       const auto u8 = game.u8string();
       (void)settings.SetText(rex::SettingLayer::kTitle, "title.game_root",
