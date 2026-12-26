@@ -1,0 +1,138 @@
+name: Build Marvel vs. Capcom 2
+
+# Builds MvC2.exe from your own game file in assets/ (default.xex, or the package
+# from 58410976\000D0000). Keep the repository PRIVATE: it holds your game file.
+
+on:
+  push:
+  workflow_dispatch:
+
+env:
+  REXGLUE_SDK_COMMIT: f46d2b821c3339c5c00bf5f486ef08365a8a5042
+  XEX_SHA256: 5fad6f78c9b1dc4e023e881c569c08ef97afe95f1b48358a772aa01bd8b8c046
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that the repository is private and holds your game file
+        shell: pwsh
+        run: |
+          if ("${{ github.event.repository.private }}" -ne "true") {
+            Write-Host "::error::Make this repository private first (Settings > General > Danger Zone > Change visibility)."
+            exit 1
+          }
+          $pkg = Get-ChildItem assets -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 1000000 } | Select-Object -First 1
+          if (-not (Test-Path assets\default.xex) -and -not $pkg) {
+            Write-Host "::error::Put your own default.xex (or the game package from 58410976\000D0000) in the assets folder."
+            exit 1
+          }
+
+      - name: Install LLVM (Clang 22 or newer) and Ninja
+        shell: pwsh
+        run: |
+          choco install ninja -y --no-progress
+          $rel = Invoke-RestMethod -Headers @{ Authorization = "Bearer ${{ github.token }}" } `
+            -Uri "https://api.github.com/repos/llvm/llvm-project/releases?per_page=40"
+          $url = $null
+          foreach ($r in $rel) {
+            if ($r.prerelease) { continue }
+            if ($r.tag_name -notmatch '^llvmorg-(\d+)\.') { continue }
+            if ([int]$Matches[1] -lt 22) { continue }
+            $a = $r.assets | Where-Object { $_.name -match '^LLVM-[\d.]+-win64\.exe$' } | Select-Object -First 1
+            if ($a) { $url = $a.browser_download_url; Write-Host "Using $($a.name)"; break }
+          }
+          if ($url) {
+            Invoke-WebRequest -Uri $url -OutFile llvm.exe
+            Start-Process -Wait -FilePath .\llvm.exe -ArgumentList '/S', '/D=C:\LLVM'
+          } else {
+            choco install llvm -y --no-progress --install-arguments="'/D=C:\LLVM'"
+          }
+          & C:\LLVM\bin\clang.exe --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+
+      - name: Put LLVM first on PATH
+        shell: pwsh
+        run: |
+          "C:\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Restore ReXGlue SDK
+        id: sdkcache
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\rexsdk
+          key: rexsdk-win-${{ env.REXGLUE_SDK_COMMIT }}
+
+      - name: Build ReXGlue SDK
+        if: steps.sdkcache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          git clone https://github.com/rexglue/rexglue-sdk.git C:\rexsrc
+          cd C:\rexsrc
+          git checkout $env:REXGLUE_SDK_COMMIT
+          git submodule update --init --recursive --depth 1 --jobs 8
+          cmake -S . -B out -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ `
+            -DREXGLUE_BUILD_TESTS=OFF -DREXGLUE_ENABLE_TRACY=OFF `
+            -DCMAKE_INSTALL_PREFIX=C:\rexsdk
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cmake --build out --target install
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Save ReXGlue SDK
+        if: steps.sdkcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\rexsdk
+          key: rexsdk-win-${{ env.REXGLUE_SDK_COMMIT }}
+
+      - name: Read and check your game file
+        shell: pwsh
+        run: |
+          $xex = 'assets\default.xex'
+          if (-not (Test-Path $xex)) {
+            $pkg = Get-ChildItem assets -File | Where-Object { $_.Length -gt 1000000 } | Select-Object -First 1
+            C:\rexsdk\bin\rexglue.exe vfs dump $pkg.FullName C:\game_files
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            $xex = 'C:\game_files\default.xex'
+          }
+          $hash = (Get-FileHash -Algorithm SHA256 $xex).Hash.ToLowerInvariant()
+          if ($hash -ne $env:XEX_SHA256) {
+            Write-Host "::error::This default.xex is not the Marvel vs. Capcom 2 version this kit was made for (SHA-256 $hash)."
+            exit 1
+          }
+          New-Item -ItemType Directory -Force project\assets | Out-Null
+          Copy-Item $xex project\assets\default.xex
+
+      - name: Recompile and build Marvel vs. Capcom 2
+        shell: pwsh
+        run: |
+          cmake -S project -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_PREFIX_PATH=C:\rexsdk
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cmake --build build
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Make the single-file MvC2.exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force runtime, dist | Out-Null
+          Get-ChildItem build -File | Where-Object { $_.Extension -in '.exe', '.dll' } | Copy-Item -Destination runtime
+          clang-cl /nologo /std:c++17 /O2 /EHsc /DUNICODE /D_UNICODE project\launcher\launcher.cpp /Fe:launcher.exe `
+            /link /SUBSYSTEM:WINDOWS shell32.lib ole32.lib user32.lib
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $id = "gh-" + "${{ github.sha }}".Substring(0, 12)
+          ./tools/pack.ps1 -Launcher launcher.exe -Runtime runtime -Out dist\MvC2.exe -BuildId $id
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MvC2
+          path: dist
+          retention-days: 30
